@@ -68,15 +68,16 @@ const cloudSet = (p, v) => fb('PUT', p, v);
 const cloudDel = p => fb('DELETE', p);
 // تحويل بين شكل البيانات في الذاكرة وشكلها في السحابة
 function toCloud(d){
-  const c = {products:{}, stock:d.stock || {}, sales:{}, users:{}, branches:{}};
+  const c = {products:{}, stock:d.stock || {}, sales:{}, users:{}, branches:{}, transfers:{}};
   (d.branches || DEFAULT_BRANCHES).forEach(b => c.branches[b.key] = b);
+  (d.transfers || []).forEach(t => c.transfers['t' + t.id] = t);
   d.products.forEach(p => c.products[p.id] = p);
   (d.sales || []).forEach(x => c.sales['s' + x.id] = x);
   (d.users || []).forEach(u => c.users[u.u] = u);
   return c;
 }
 function fromCloud(c){
-  return {products:Object.values(c.products || {}), stock:c.stock || {}, sales:Object.values(c.sales || {}), users:Object.values(c.users || {}), branches:c.branches ? Object.values(c.branches) : DEFAULT_BRANCHES.map(b => ({...b}))};
+  return {products:Object.values(c.products || {}), stock:c.stock || {}, sales:Object.values(c.sales || {}), users:Object.values(c.users || {}), branches:c.branches ? Object.values(c.branches) : DEFAULT_BRANCHES.map(b => ({...b})), transfers:Object.values(c.transfers || {})};
 }
 async function loadDB(){
   let c = await fb('GET', '');
@@ -88,7 +89,7 @@ async function loadDB(){
   const d = fromCloud(c); applyBranches(d.branches); return d;
 }
 function sync(promise){ promise.catch(() => toast('تعذر الحفظ على السحابة - تأكد من الإنترنت', true)); return promise; }
-let db = {products:[], stock:{}, sales:[], users:[], branches:[]};
+let db = {products:[], stock:{}, sales:[], users:[], branches:[], transfers:[]};
 let session = null;
 try { session = JSON.parse(localStorage.getItem(SESSION_KEY)); } catch(e){}
 let tab = null;                // التبويب الحالي
@@ -138,12 +139,25 @@ function logout(){ session = null; try { localStorage.removeItem(SESSION_KEY); }
 
 /* ===== الهيكل العام + التبويبات ===== */
 function tabsFor(){
-  if (session.role === 'admin') return [{k:'products',t:'المنتجات',i:'👗'},{k:'inventory',t:'المخزون',i:'📦'},{k:'reports',t:'التقارير',i:'📊'},{k:'branches',t:'الفروع',i:'🏬'},{k:'others',t:'بحث',i:'🔎'},{k:'accounts',t:'الحسابات',i:'👤'}];
+  if (session.role === 'admin') return [{k:'products',t:'المنتجات',i:'👗'},{k:'inventory',t:'المخزون',i:'📦'},{k:'reports',t:'التقارير',i:'📊'},{k:'branches',t:'الفروع',i:'🏬'},{k:'transfers',t:'التحويلات',i:'🔁'},{k:'others',t:'بحث',i:'🔎'},{k:'accounts',t:'الحسابات',i:'👤'}];
   const all = [{k:'cashier',t:'الكاشير',i:'🛒'},{k:'others',t:'مخزون الفروع',i:'🔎'}];
   // الصلاحيات: لو للحساب قائمة tabs يتم عرضها فقط
   const base = session.tabs && session.tabs.length ? all.filter(t => session.tabs.includes(t.k)) : all;
   if (can('cancel') || can('return')) base.push({k:'sales',t:'الفواتير',i:'🧾'});   // يظهر فقط لمن لديه صلاحية
+  base.push({k:'transfers',t:'التحويلات',i:'🔁'});
   return base;
+}
+// عدد التحويلات التي تنتظر استلاماً: للمدير كل الفروع، وللفرع ما هو موجه إليه
+const pendingFor = () => db.transfers.filter(t => t.status === 'pending' && (session.role === 'admin' || t.to === session.branch)).length;
+function renderNav(){
+  const nav = document.getElementById('nav'); if (!nav || !session) return;
+  nav.innerHTML = tabsFor().map(t => { const n = t.k === 'transfers' ? pendingFor() : 0;
+    return `<button onclick="go('${t.k}')" class="relative flex-1 py-2 text-xs font-bold text-gray-500 ${t.k === tab ? 'tab-active' : ''}" style="min-width:64px"><div class="text-xl">${t.i}</div>${t.t}${n ? `<span class="absolute bg-red-600 text-white rounded-full px-1.5" style="top:2px;right:14px;font-size:10px;line-height:16px">${n}</span>` : ''}</button>`; }).join('');
+  const n = pendingFor(), adm = session.role === 'admin';
+  const oldest = Math.max(0, ...db.transfers.filter(t => t.status === 'pending' && (adm || t.to === session.branch)).map(ageDays));
+  const msg = adm ? '🔁 ' + fmt(n) + ' تحويل بانتظار الاستلام' + (oldest ? ' — أقدمها مرّ عليه ' + daysAr(oldest) : '') : '📦 لديك ' + fmt(n) + ' تحويل بانتظار تأكيد الاستلام';
+  document.getElementById('banner').innerHTML = n && tab !== 'transfers'
+    ? `<div onclick="go('transfers')" class="bg-amber-100 text-amber-900 text-sm font-bold px-4 py-2 text-center cursor-pointer">${msg} — اضغط للعرض</div>` : '';
 }
 function renderApp(){
   const tabs = tabsFor();
@@ -154,16 +168,15 @@ function renderApp(){
       <span class="text-sm mr-2 opacity-80">${esc(session.name)}</span></div>
     <div class="flex gap-2"><button onclick="refreshData(true)" class="text-sm bg-white/10 rounded-lg px-3 py-1.5">🔄 تحديث</button><button onclick="logout()" class="text-sm bg-white/10 rounded-lg px-3 py-1.5">خروج</button></div>
   </header>
+  <div id="banner"></div>
   <main id="view" class="p-3 max-w-3xl mx-auto"></main>
-  <nav class="fixed bottom-0 inset-x-0 bg-white border-t flex z-40" style="padding-bottom:env(safe-area-inset-bottom,0px)">
-    ${tabs.map(t => `<button onclick="go('${t.k}')" class="flex-1 py-2 text-xs font-bold text-gray-500 ${t.k === tab ? 'tab-active' : ''}">
-      <div class="text-xl">${t.i}</div>${t.t}</button>`).join('')}
-  </nav>`;
+  <nav id="nav" class="fixed bottom-0 inset-x-0 bg-white border-t flex overflow-x-auto z-40" style="padding-bottom:env(safe-area-inset-bottom,0px)"></nav>`;
   renderView();
 }
 function go(k){ tab = k; ui.q = ''; ui.cq = ''; ui.bsel = null; renderApp(); window.scrollTo(0,0); }
 function renderView(){
-  ({products:vProducts, inventory:vInventory, reports:vReports, others:vOthers, cashier:vCashier, accounts:vAccounts, sales:vSales, branches:vBranches})[tab]();
+  ({products:vProducts, inventory:vInventory, reports:vReports, others:vOthers, cashier:vCashier, accounts:vAccounts, sales:vSales, branches:vBranches, transfers:vTransfers})[tab]();
+  renderNav();
 }
 const view = () => document.getElementById('view');
 
@@ -233,7 +246,7 @@ function delProduct(id){
 function vInventoryBase(){
   view().innerHTML = `
   <div class="card p-3 mb-3">
-    <h3 class="font-extrabold mb-2">🔁 تحويل مخزون بين المواقع</h3>
+    <h3 class="font-extrabold mb-2">🔁 تحويل مخزون بين المواقع <span class="text-xs font-normal text-gray-500">(يحتاج تأكيد استلام)</span></h3>
     <select id="tp" class="inp mb-2" onchange="tfSizes()">${db.products.map(p => `<option value="${p.id}">${esc(p.name)} (${esc(p.sku)})</option>`).join('')}</select>
     <select id="tz" class="inp mb-2"></select>
     <div class="grid grid-cols-2 gap-2 mb-2">
@@ -241,7 +254,7 @@ function vInventoryBase(){
       <select id="tt" class="inp">${LOCS.map((l, i) => `<option value="${l.key}" ${i === 1 ? 'selected' : ''}>إلى: ${l.name}</option>`).join('')}</select>
     </div>
     <input id="tq" type="number" inputmode="numeric" min="1" value="1" class="inp mb-2" placeholder="الكمية">
-    <button onclick="doTransfer()" class="btn bg-ink text-white w-full">تنفيذ التحويل</button>
+    <button onclick="doTransfer()" class="btn bg-ink text-white w-full">تسجيل التحويل</button>
   </div>
   <div class="card p-3 mb-3">
     <label class="text-sm font-bold">اختر الموقع</label>
@@ -277,19 +290,10 @@ async function doTransfer(){
   if (!pid || !size) return toast('اختر المنتج والمقاس', true);
   if (from === to) return toast('اختر موقعين مختلفين', true);
   if (!(q > 0)) return toast('أدخل كمية صحيحة', true);
-  const path = l => '/stock/' + pid + '/' + l + '/' + encodeURIComponent(size);
-  try {
-    const cur = (await fb('GET', path(from))) || 0;
-    if (q > cur) return toast('المتاح في ' + locName(from) + ': ' + cur, true);
-    const left = await fb('PUT', path(from), {'.sv': {increment: -q}});
-    if (typeof left === 'number' && left < 0) { await fb('PUT', path(from), {'.sv': {increment: q}}); return toast('نفدت الكمية، حاول مرة أخرى', true); }
-    const right = await fb('PUT', path(to), {'.sv': {increment: q}});
-    db.stock[pid] = db.stock[pid] || {}; db.stock[pid][from] = db.stock[pid][from] || {}; db.stock[pid][to] = db.stock[pid][to] || {};
-    db.stock[pid][from][size] = typeof left === 'number' ? left : cur - q;
-    db.stock[pid][to][size] = typeof right === 'number' ? right : (db.stock[pid][to][size] || 0) + q;
-    toast('تم تحويل ' + q + ' قطعة من ' + locName(from) + ' إلى ' + locName(to)); vInventory();
-  } catch(e){ toast('تعذر التحويل، تأكد من الإنترنت', true); }
+  try { if (await createTransfer(from, to, pid, size, q)) { toast('تم تسجيل التحويل بانتظار تأكيد استلام ' + locName(to)); vInventory(); renderNav(); } }
+  catch(e){ toast('تعذر التحويل، تأكد من الإنترنت', true); }
 }
+
 function adj(pid, s, d){ setQty(pid, s, Math.max(0, qtyOf(pid, ui.loc, s) + d)); }
 function setQty(pid, s, v){
   v = Math.max(0, parseInt(v) || 0);
@@ -337,6 +341,7 @@ function vReports(){
   const sizes = Object.entries(sm).filter(e => e[1] > 0).sort((a, b) => b[1] - a[1]).slice(0, 6);
   // قيمة المخزون الحالي بسعر البيع
   let units = 0, value = 0; db.products.forEach(p => LOCS.forEach(l => { const n = totalAt(p, l.key); units += n; value += n * p.price; }));
+  const transitQ = db.transfers.filter(t => t.status === 'pending').reduce((a, t) => a + t.qty, 0);
   // تنبيهات النقص: المخزن الرئيسي 5 أو أقل، والفرع 1 أو أقل لصنف مطلوب في الفترة
   const sold = new Set(all.map(s => s.pid + '|' + s.size)), alerts = [];
   db.products.forEach(p => p.sizes.forEach(z => {
@@ -369,7 +374,7 @@ function vReports(){
     <h3 class="font-extrabold mb-1">⚠️ تنبيهات النقص</h3>
     <div class="text-xs text-gray-500 mb-2">المخزن الرئيسي (5 قطع أو أقل) + أصناف مطلوبة نفدت من الفروع</div>
     ${alerts.slice(0, 20).map(a => `<div class="flex justify-between text-sm py-1 border-b"><span>${esc(a.p.name)} — ${esc(a.z)} <span class="text-xs text-gray-500">(${locName(a.loc)})</span></span><span class="font-bold ${a.n === 0 ? 'text-red-600' : 'text-amber-700'}">${a.n === 0 ? 'نفد' : 'متبقي ' + a.n}</span></div>`).join('') || '<div class="text-sm text-green-700">لا توجد تنبيهات 👌</div>'}
-    <div class="text-sm mt-3 bg-[#faf7f2] rounded-xl p-2">إجمالي المخزون: <b>${fmt(units)}</b> قطعة — بقيمة بيع <b>${fmt(Math.round(value))}</b> ج.م</div>
+    <div class="text-sm mt-3 bg-[#faf7f2] rounded-xl p-2">إجمالي المخزون: <b>${fmt(units)}</b> قطعة — بقيمة بيع <b>${fmt(Math.round(value))}</b> ج.م${transitQ ? '<br>🔁 تحويلات لم تُستلم بعد: <b>' + fmt(transitQ) + '</b> قطعة' : ''}</div>
   </div>
   <div class="card p-3 mb-3">
     <div class="flex justify-between items-center mb-2"><h3 class="font-extrabold">📅 المبيعات يوم بيوم</h3></div>
@@ -455,7 +460,7 @@ function vBranchDetail(key){
   <div class="card p-3 mb-3"><h3 class="font-extrabold mb-2">👤 حسابات الفرع</h3>
     ${users.map(u => `<div class="py-2 border-b ${u.disabled ? 'opacity-60' : ''}">
       <div class="flex justify-between text-sm"><b>${esc(u.name)}${u.disabled ? ' (موقوف)' : ''}</b><span dir="ltr" class="text-xs text-gray-500">${esc(u.u)} / ${esc(u.p)}</span></div>
-      ${[['cancel', 'إلغاء فاتورة البيع'], ['return', 'عمل مرتجع']].map(([k, t]) => `<label class="flex items-center gap-2 text-sm mt-1"><input type="checkbox" class="w-5 h-5" ${userCan(u, k) ? 'checked' : ''} onchange="accCan('${u.u}')" data-pu="${u.u}" data-pk="${k}"> ${t}</label>`).join('')}
+      ${[['cancel', 'إلغاء فاتورة البيع'], ['return', 'عمل مرتجع'], ['transfer', 'إنشاء تحويلات']].map(([k, t]) => `<label class="flex items-center gap-2 text-sm mt-1"><input type="checkbox" class="w-5 h-5" ${userCan(u, k) ? 'checked' : ''} onchange="accCan('${u.u}')" data-pu="${u.u}" data-pk="${k}"> ${t}</label>`).join('')}
       <div class="flex gap-2 mt-2"><button onclick="accPass('${u.u}')" class="btn bg-ink text-white text-sm py-1.5">تغيير كلمة المرور</button>
       <button onclick="accToggle('${u.u}')" class="btn bg-amber-100 text-amber-800 text-sm py-1.5">${u.disabled ? 'تفعيل' : 'إيقاف'}</button></div></div>`).join('') || '<div class="text-sm text-gray-500">لا توجد حسابات لهذا الفرع</div>'}
   </div>
@@ -473,6 +478,133 @@ function brTarget(k){
   const b = db.branches.find(x => x.key === k), t = prompt('الهدف الشهري للمبيعات بالجنيه (اكتب 0 للإلغاء):', b.target || ''); if (t === null) return;
   const v = parseFloat(t); if (!(v >= 0)) return toast('رقم غير صحيح', true);
   b.target = v; sync(cloudSet('/branches/' + k, b)); toast('تم حفظ الهدف'); renderView();
+}
+
+/* ===== التحويلات بين المواقع (إرسال ← استلام) ===== */
+const stkPath = (l, pid, size) => '/stock/' + pid + '/' + l + '/' + encodeURIComponent(size);
+function setLocalStk(pid, l, size, v){ db.stock[pid] = db.stock[pid] || {}; db.stock[pid][l] = db.stock[pid][l] || {}; db.stock[pid][l][size] = v; }
+// الإرسال: يخصم من رصيد المرسل فوراً ويسجل تحويلاً "بانتظار الاستلام"
+async function createTransfer(from, to, pid, size, q){
+  const cur = (await fb('GET', stkPath(from, pid, size))) || 0;
+  if (q > cur) { toast('المتاح في ' + locName(from) + ': ' + cur, true); return false; }
+  const left = await fb('PUT', stkPath(from, pid, size), {'.sv': {increment: -q}});
+  if (typeof left === 'number' && left < 0) { await fb('PUT', stkPath(from, pid, size), {'.sv': {increment: q}}); toast('نفدت الكمية، حاول مرة أخرى', true); return false; }
+  const p = db.products.find(x => x.id === pid) || {};
+  const t = {id:Date.now(), date:today(), time:new Date().toLocaleTimeString('ar-EG'), from, to, pid, name:p.name, sku:p.sku, size, qty:q, status:'pending', by:session.u};
+  try { await cloudSet('/transfers/t' + t.id, t); }
+  catch(e){ await fb('PUT', stkPath(from, pid, size), {'.sv': {increment: q}}); throw e; }   // تراجع لو فشل التسجيل
+  setLocalStk(pid, from, size, typeof left === 'number' ? left : cur - q); db.transfers.push(t);
+  return true;
+}
+// عدّاد الأيام منذ الإرسال (بدون مدة محددة)
+const daysBetween = (a, b) => Math.floor((new Date(a) - new Date(b)) / 864e5);
+const ageDays = t => Math.max(0, daysBetween(today(), t.date));
+const daysAr = n => n === 0 ? 'اليوم' : n === 1 ? 'يوم' : n === 2 ? 'يومان' : n <= 10 ? n + ' أيام' : n + ' يوم';
+const ageLine = t => `<div class="text-xs mt-1 text-amber-800">⏳ ${ageDays(t) === 0 ? 'أُرسل اليوم' : 'مرّ ' + daysAr(ageDays(t)) + ' على الإرسال'}</div>`;
+const trOf = id => db.transfers.find(x => String(x.id) === String(id));
+// قراءة حديثة للتحويل من السحابة للتأكد أنه ما زال معلقاً (منعاً للاستلام مرتين)
+async function freshPending(id){
+  const c = await fb('GET', '/transfers/t' + id);
+  if (!c || c.status !== 'pending') { toast('تم التعامل مع هذا التحويل بالفعل', true); await refreshData(true); return null; }
+  return c;
+}
+async function finishTransfer(id, status, note){
+  const t = trOf(id); if (!t) return;
+  const adm = session.role === 'admin';
+  if (status === 'received' || status === 'rejected') { if (!adm && t.to !== session.branch) return toast('هذا التحويل غير موجه لفرعك', true); }
+  else if (!adm && t.from !== session.branch) return toast('غير مسموح', true);
+  try {
+    const c = await freshPending(id); if (!c) return;
+    const back = status === 'received' ? c.to : c.from;   // الاستلام يضيف للمستلم، والرفض/الإلغاء يرجّع للمرسل
+    c.status = status; c.endBy = session.u; c.endAt = new Date().toLocaleString('ar-EG'); if (note) c.note = note;
+    if (status === 'received') { c.recvBy = session.u; c.recvAt = c.endAt; }
+    await cloudSet('/transfers/t' + id, c);
+    const v = await fb('PUT', stkPath(back, c.pid, c.size), {'.sv': {increment: c.qty}});
+    setLocalStk(c.pid, back, c.size, typeof v === 'number' ? v : qtyOf(c.pid, back, c.size) + c.qty);
+    Object.assign(t, c);
+    toast(status === 'received' ? '✅ تم الاستلام وإضافة ' + c.qty + ' قطعة لرصيد ' + locName(c.to) : status === 'rejected' ? 'تم الرفض وإرجاع الكمية للمرسل' : 'تم إلغاء التحويل وإرجاع الكمية لرصيدك');
+    renderView();
+  } catch(e){ toast('تعذر تنفيذ العملية، تأكد من الإنترنت', true); }
+}
+const receiveTransfer = id => { if (confirm('أكّد فقط بعد وصول القطع فعلياً وفحصها. ستضاف لرصيد الفرع الآن. متأكد؟')) finishTransfer(id, 'received'); };
+const rejectTransfer = id => { const n = prompt('سبب الرفض (اختياري):'); if (n !== null) finishTransfer(id, 'rejected', n.trim()); };
+const cancelTransfer = id => { if (confirm('إلغاء التحويل وإرجاع الكمية لرصيد المرسل؟')) finishTransfer(id, 'cancelled'); };
+function trCard(t){
+  const adm = session.role === 'admin', me = session.branch;
+  const st = {pending:['⏳ بانتظار الاستلام','bg-amber-100 text-amber-800'], received:['✅ تم الاستلام','bg-green-100 text-green-800'], rejected:['↩ مرفوض','bg-red-100 text-red-700'], cancelled:['✖ ملغي','bg-gray-200 text-gray-700']}[t.status] || ['', ''];
+  const who = n => { const u = db.users.find(x => x.u === n); return n ? esc(u ? u.name : n) : '—'; };
+  const canRecv = t.status === 'pending' && (adm || t.to === me), canCancel = t.status === 'pending' && (adm || t.from === me);
+  return `<div class="card p-3">
+    <div class="flex justify-between gap-2">
+      <div><div class="font-bold">${esc(t.name)} <span class="text-xs text-gray-500" dir="ltr">${esc(t.sku)}</span></div>
+      <div class="text-sm">مقاس <b>${esc(t.size)}</b> × <b>${fmt(t.qty)}</b></div>
+      <div class="text-xs text-gray-600 mt-1">من <b>${locName(t.from)}</b> ← إلى <b>${locName(t.to)}</b></div>
+      <div class="text-xs text-gray-500">${esc(t.date)} ${esc(t.time || '')} — أرسله ${who(t.by)}</div>${t.status === 'pending' ? ageLine(t) : ''}</div>
+      <div class="text-left"><span class="text-xs rounded-lg px-2 py-1 font-bold ${st[1]}">${st[0]}</span></div>
+    </div>
+    ${t.status === 'received' ? `<div class="text-xs text-green-700 mt-1">استلمه ${who(t.recvBy)} — ${esc(t.recvAt || '')}</div>` : ''}
+    ${t.status === 'rejected' || t.status === 'cancelled' ? `<div class="text-xs text-gray-500 mt-1">${who(t.endBy)} — ${esc(t.endAt || '')}${t.note ? ' — ' + esc(t.note) : ''} (رجعت الكمية للمرسل)</div>` : ''}
+    ${canRecv || canCancel ? `<div class="flex gap-2 mt-2">
+      ${canRecv ? `<button onclick="receiveTransfer('${t.id}')" class="btn bg-green-600 text-white text-sm py-1.5 flex-1">✔ تأكيد الاستلام</button><button onclick="rejectTransfer('${t.id}')" class="btn bg-red-100 text-red-700 text-sm py-1.5">رفض</button>` : ''}
+      ${canCancel ? `<button onclick="cancelTransfer('${t.id}')" class="btn bg-gray-100 text-gray-700 text-sm py-1.5">إلغاء التحويل</button>` : ''}</div>` : ''}
+  </div>`;
+}
+function vTransfers(){ if (session.role === 'admin') vTransfersAdmin(); else { vTransfersBranch(); xfSizes(); } }
+function xfSizes(){
+  const pid = (document.getElementById('xp') || {}).value, z = document.getElementById('xz'), p = db.products.find(x => x.id === pid);
+  if (z) z.innerHTML = p ? p.sizes.map(x => `<option value="${esc(x)}">${esc(x)} (متاح ${qtyOf(pid, session.branch, x)})</option>`).join('') : '';
+}
+function vTransfersBranch(){
+  const me = session.branch, mine = db.transfers.filter(t => t.from === me || t.to === me).sort((a, b) => b.id - a.id);
+  const inc = mine.filter(t => t.status === 'pending' && t.to === me), out = mine.filter(t => t.status === 'pending' && t.from === me), hist = mine.filter(t => t.status !== 'pending').slice(0, 30);
+  view().innerHTML = `
+  <div class="card p-3 mb-3 ${inc.length ? 'border-2 border-amber-400' : ''}">
+    <h3 class="font-extrabold mb-2">📥 تحويلات بانتظار استلامك (${fmt(inc.length)})</h3>
+    <div class="space-y-3">${inc.map(trCard).join('') || '<div class="text-sm text-gray-500">لا توجد تحويلات واردة</div>'}</div>
+  </div>
+  ${can('transfer') ? `<div class="card p-3 mb-3">
+    <h3 class="font-extrabold mb-1">📤 تحويل منتج إلى فرع آخر</h3>
+    <div class="text-xs text-gray-500 mb-2">تُخصم الكمية من رصيدك فوراً، وتضاف للفرع الآخر عند تأكيده استلام الشحنة.</div>
+    <select id="xp" class="inp mb-2" onchange="xfSizes()">${db.products.map(p => `<option value="${p.id}">${esc(p.name)} (${esc(p.sku)}) — رصيدك ${fmt(totalAt(p, me))}</option>`).join('')}</select>
+    <div class="grid grid-cols-2 gap-2 mb-2">
+      <select id="xz" class="inp"></select>
+      <select id="xd" class="inp">${LOCS.filter(l => l.key !== me).map(l => `<option value="${l.key}">إلى: ${l.name}</option>`).join('')}</select>
+    </div>
+    <input id="xq" type="number" inputmode="numeric" min="1" value="1" class="inp mb-2" placeholder="الكمية">
+    <button onclick="doBranchTransfer(this)" class="btn bg-ink text-white w-full">تسجيل التحويل</button>
+  </div>` : ''}
+  <div class="card p-3 mb-3"><h3 class="font-extrabold mb-2">⏳ تحويلات أرسلتها ولم تُستلم (${fmt(out.length)})</h3>
+    <div class="space-y-3">${out.map(trCard).join('') || '<div class="text-sm text-gray-500">لا توجد</div>'}</div></div>
+  <div class="card p-3 mb-3"><h3 class="font-extrabold mb-2">🗂 آخر التحويلات</h3>
+    <div class="space-y-3">${hist.map(trCard).join('') || '<div class="text-sm text-gray-500">لا توجد</div>'}</div></div>`;
+}
+async function doBranchTransfer(btn){
+  if (!can('transfer')) return toast('غير مسموح لك بإنشاء تحويلات', true);
+  const pid = xp.value, size = xz.value, to = xd.value, q = parseInt(xq.value);
+  if (!pid || !size || !to) return toast('أكمل بيانات التحويل', true);
+  if (!(q > 0)) return toast('أدخل كمية صحيحة', true);
+  btn.disabled = true;
+  try { if (await createTransfer(session.branch, to, pid, size, q)) { toast('تم تسجيل التحويل وخصمه من رصيدك، بانتظار تأكيد ' + locName(to)); renderView(); } }
+  catch(e){ toast('تعذر التحويل، تأكد من الإنترنت', true); }
+  btn.disabled = false;
+}
+function vTransfersAdmin(){
+  const all = db.transfers.slice().sort((a, b) => b.id - a.id), pend = all.filter(t => t.status === 'pending');
+  const oldest = pend.length ? Math.max(...pend.map(ageDays)) : 0;
+  const transit = pend.reduce((a, t) => a + t.qty, 0), tv = pend.reduce((a, t) => { const p = db.products.find(x => x.id === t.pid); return a + t.qty * (p ? p.price : 0); }, 0);
+  const todayRec = all.filter(t => t.status === 'received' && t.date === today()).length;
+  const f = ui.tf || 'pending', list = all.filter(t => f === 'all' || (f === 'pending' ? t.status === 'pending' : f === 'received' ? t.status === 'received' : t.status === 'rejected' || t.status === 'cancelled')).slice(0, 100);
+  const chip = (k, t) => `<button onclick="ui.tf='${k}';vTransfers()" class="btn text-sm py-1.5 ${f === k ? 'bg-ink text-white' : 'bg-white border'}">${t}</button>`;
+  const kpi = (t, v, c) => `<div class="card p-3 text-center"><div class="text-xs text-gray-500">${t}</div><div class="text-xl font-extrabold ${c || 'gold'}">${v}</div></div>`;
+  view().innerHTML = `
+  <div class="grid grid-cols-2 gap-3 mb-3">
+    ${kpi('بانتظار الاستلام', fmt(pend.length))}${kpi('أقدم تحويل معلق', pend.length ? daysAr(oldest) : '—')}
+    ${kpi('قطع بانتظار الاستلام', fmt(transit))}${kpi('قيمتها (ج.م)', fmt(Math.round(tv)))}
+  </div>
+  <div class="card p-3 mb-3 flex justify-between items-center"><span class="text-sm">استُلم اليوم: <b>${fmt(todayRec)}</b></span>
+    <button onclick="go('inventory')" class="btn bg-gold text-white text-sm py-1.5">➕ تحويل جديد</button></div>
+  <div class="flex gap-2 flex-wrap mb-3">${chip('pending', 'بانتظار الاستلام')}${chip('received', 'تم الاستلام')}${chip('closed', 'ملغي / مرفوض')}${chip('all', 'الكل')}</div>
+  <div class="space-y-3 mb-5">${list.map(trCard).join('') || '<div class="text-center text-gray-500 p-6">لا توجد تحويلات</div>'}</div>`;
 }
 
 /* ===== شاشة الكاشير (الفروع) ===== */
@@ -542,7 +674,7 @@ async function sell(pid){
 
 /* ===== الفواتير: الإلغاء والمرتجع (بصلاحيات) ===== */
 // الحساب بدون perms: المدير مسموح له، والفروع مغلق عليهم افتراضياً
-const userCan = (u, k) => u.perms ? !!u.perms[k] : u.role === 'admin';
+const userCan = (u, k) => (u.perms && k in u.perms) ? !!u.perms[k] : (k === 'transfer' ? true : u.role === 'admin' && !u.perms);
 const can = k => userCan(session, k);
 const netQty = s => s.cancelled ? 0 : s.qty - (s.retQty || 0);
 const netTotal = s => netQty(s) * (s.total / s.qty);
@@ -699,7 +831,7 @@ function vAccounts(){
         <label class="flex items-center gap-2 text-sm"><input type="checkbox" class="w-5 h-5" ${(!u.tabs || u.tabs.includes(p.k)) ? 'checked' : ''} onchange="accPerm('${u.u}')" data-u="${u.u}" data-k="${p.k}"> ${p.t}</label>`).join('')}
       </div>`}
       <div class="border-t pt-2 mb-2 space-y-1">
-        ${[['cancel','إلغاء فاتورة البيع'],['return','عمل مرتجع']].map(([k,t]) => `
+        ${[['cancel','إلغاء فاتورة البيع'],['return','عمل مرتجع'],['transfer','إنشاء تحويلات']].map(([k,t]) => `
         <label class="flex items-center gap-2 text-sm"><input type="checkbox" class="w-5 h-5" ${userCan(u,k) ? 'checked' : ''} onchange="accCan('${u.u}')" data-pu="${u.u}" data-pk="${k}"> ${t}</label>`).join('')}
       </div>
       <div class="flex gap-2 flex-wrap">
@@ -741,7 +873,7 @@ async function migrateLocal(){
   } catch(e){ toast('فشل الرفع', true); }
 }
 function accCan(n){
-  const u = getU(n); u.perms = {cancel:false, return:false};
+  const u = getU(n); u.perms = {cancel:false, return:false, transfer:false};
   document.querySelectorAll('input[data-pu="' + n + '"]').forEach(c => u.perms[c.dataset.pk] = c.checked);
   sync(cloudSet('/users/' + n, u)); toast('تم تحديث الصلاحيات');
 }
@@ -771,8 +903,17 @@ async function refreshData(manual){
   try {
     const nd = await loadDB();
     if (JSON.stringify(nd) === JSON.stringify(db)) { if (manual === true) toast('البيانات محدثة'); return; }
+    const oldT = new Map((db.transfers || []).map(t => [t.id, t.status]));
     db = nd;
     if (session) { const l = db.users.find(u => u.u === session.u && userOk(u)); if (!l) return logout(); session = l; }
+    if (session) {
+      const adm = session.role === 'admin', me = session.branch;
+      const arrived = db.transfers.filter(t => !oldT.has(t.id) && t.status === 'pending' && (adm || t.to === me));
+      const changed = db.transfers.filter(t => oldT.get(t.id) === 'pending' && t.status !== 'pending' && (adm || t.from === me));
+      if (arrived.length) toast(adm ? '🔁 تحويل جديد بين الفروع' : '📦 وصلك تحويل جديد بانتظار تأكيد الاستلام');
+      else if (changed.length) toast(changed[0].status === 'received' ? '✅ تم استلام تحويلك' : 'تم تحديث حالة تحويلك');
+      renderNav();
+    }
     const a = document.activeElement, typing = a && /INPUT|SELECT|TEXTAREA/.test(a.tagName);
     if (session && (manual === true || (!typing && !['cashier','accounts','products'].includes(tab)))) renderApp();
   } catch(e){ if (manual === true) toast('تعذر التحديث', true); }
