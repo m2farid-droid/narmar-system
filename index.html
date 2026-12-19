@@ -39,7 +39,7 @@ function applyBranches(list){
   LOCS.length = 0; LOCS.push({key:'main', name:'المخزن الرئيسي'}, ...act);
 }
 const isLive = k => BRANCHES.some(b => b.key === k);
-const userOk = u => !u.disabled && (u.role === 'admin' || isLive(u.branch));
+const userOk = u => !u.disabled && (u.role === 'admin' || u.role === 'lookup' || isLive(u.branch));
 const locName = k => (LOCS.find(l => l.key === k) || (typeof db !== 'undefined' && db.branches || []).find(b => b.key === k) || {}).name || k;
 
 // حسابات الدخول (اسم المستخدم / كلمة المرور) - يمكنك تغييرها من هنا
@@ -140,6 +140,7 @@ function logout(){ session = null; try { localStorage.removeItem(SESSION_KEY); }
 /* ===== الهيكل العام + التبويبات ===== */
 function tabsFor(){
   if (session.role === 'admin') return [{k:'products',t:'المنتجات',i:'👗'},{k:'inventory',t:'المخزون',i:'📦'},{k:'reports',t:'التقارير',i:'📊'},{k:'branches',t:'الفروع',i:'🏬'},{k:'transfers',t:'التحويلات',i:'🔁'},{k:'others',t:'بحث',i:'🔎'},{k:'accounts',t:'الحسابات',i:'👤'}];
+  if (session.role === 'lookup') return [{k:'lookup',t:'بحث المنتجات',i:'🔎'}];
   const all = [{k:'cashier',t:'الكاشير',i:'🛒'},{k:'others',t:'مخزون الفروع',i:'🔎'}];
   // الصلاحيات: لو للحساب قائمة tabs يتم عرضها فقط
   const base = session.tabs && session.tabs.length ? all.filter(t => session.tabs.includes(t.k)) : all;
@@ -175,7 +176,7 @@ function renderApp(){
 }
 function go(k){ tab = k; ui.q = ''; ui.cq = ''; ui.bsel = null; renderApp(); window.scrollTo(0,0); }
 function renderView(){
-  ({products:vProducts, inventory:vInventory, reports:vReports, others:vOthers, cashier:vCashier, accounts:vAccounts, sales:vSales, branches:vBranches, transfers:vTransfers})[tab]();
+  ({products:vProducts, inventory:vInventory, reports:vReports, others:vOthers, lookup:vLookup, cashier:vCashier, accounts:vAccounts, sales:vSales, branches:vBranches, transfers:vTransfers})[tab]();
   renderNav();
 }
 const view = () => document.getElementById('view');
@@ -784,6 +785,50 @@ function renderOthers(){
     </div>`).join('');
 }
 
+/* ===== شاشة بحث المنتجات (قراءة فقط - حسابات السوشيال ميديا) ===== */
+function vLookup(){
+  view().innerHTML = `
+  <div class="card p-3 mb-3">
+    <label class="text-sm font-bold">ابحث بكود الموديل (SKU) أو الاسم</label>
+    <input id="sq" class="inp mt-1" dir="ltr" placeholder="مثال: J7.1-E" value="${esc(ui.q)}" oninput="ui.q=this.value;renderLookup()" autocomplete="off">
+    <div class="flex gap-2 flex-wrap mt-3">
+      <button onclick="ui.bsel=null;renderLookup()" class="btn text-xs ${!ui.bsel ? 'bg-gold text-white' : 'bg-[#efe6d6]'}">كل الفروع</button>
+      ${BRANCHES.map(b => `<button onclick="ui.bsel='${b.key}';renderLookup()" class="btn text-xs ${ui.bsel === b.key ? 'bg-gold text-white' : 'bg-[#efe6d6]'}">${esc(b.name)}</button>`).join('')}
+    </div>
+  </div>
+  <div id="oth"></div>`;
+  renderLookup();
+}
+function renderLookup(){
+  const q = ui.q.trim().toLowerCase(), box = document.getElementById('oth');
+  if (!box) return;
+  if (!q) { box.innerHTML = '<div class="text-center text-gray-500 p-8">اكتب كود الموديل أو اسمه لعرض المتاح في الفروع 🔎</div>'; return; }
+  const list = db.products.filter(p => String(p.sku || '').toLowerCase().includes(q) || String(p.name || '').toLowerCase().includes(q));
+  if (!list.length) { box.innerHTML = '<div class="text-center text-red-600 p-8">لا يوجد موديل بهذا الكود</div>'; return; }
+  const locs = ui.bsel ? BRANCHES.filter(b => b.key === ui.bsel) : BRANCHES;
+  box.innerHTML = list.map(p => {
+    const avail = locs.filter(b => totalAt(p, b.key) > 0);
+    return `
+    <div class="card overflow-hidden mb-4">
+      <div class="p-3 flex gap-3 items-center bg-[#efe6d6]">
+        <img src="${esc(p.img)}" onerror="this.src='${PLACEHOLDER}'" class="w-14 h-16 object-cover rounded-lg">
+        <div><div class="font-bold">${esc(p.name)}</div><div class="text-xs" dir="ltr">${esc(p.sku)}</div><div class="text-xs mt-1">${fmt(p.price)} ج.م</div></div>
+      </div>
+      <div class="px-3 py-2 text-sm font-bold ${avail.length ? 'bg-green-50 text-green-800' : 'bg-red-50 text-red-700'}">
+        ${avail.length ? 'متاح في: ' + avail.map(b => esc(b.name)).join(' / ') : 'غير متاح في الفروع المحددة'}
+      </div>
+      <div class="overflow-x-auto"><table class="w-full text-sm">
+        <thead class="bg-ink text-white"><tr><th class="p-2 text-right">الفرع</th>${p.sizes.map(s => `<th class="p-2">${esc(s)}</th>`).join('')}<th class="p-2">الإجمالي</th></tr></thead>
+        <tbody>${locs.map(b => { const t = totalAt(p, b.key);
+          return `<tr class="border-b ${t ? '' : 'opacity-50'}"><td class="p-2 font-bold">${esc(b.name)}</td>
+          ${p.sizes.map(s => { const n = qtyOf(p.id, b.key, s); return `<td class="p-2 text-center ${n ? 'font-extrabold text-green-700' : 'text-gray-300'}">${n || '—'}</td>`; }).join('')}
+          <td class="p-2 text-center font-extrabold ${t ? 'text-green-700' : 'text-red-500'}">${t}</td></tr>`; }).join('')}</tbody>
+      </table></div>
+    </div>`;
+  }).join('');
+}
+const roleLabel = u => u.role === 'admin' ? 'مدير' : u.role === 'lookup' ? 'بحث المنتجات فقط' : locName(u.branch);
+
 /* ===== شاشة إدارة الحسابات والصلاحيات (Admin) ===== */
 const PERMS = [{k:'cashier', t:'تسجيل المبيعات (الكاشير)'}, {k:'others', t:'رؤية مخزون الفروع'}];
 function vAccounts(){
@@ -824,13 +869,13 @@ function vAccounts(){
       <div class="flex justify-between items-start mb-2">
         <div><div class="font-bold">${esc(u.name)} ${u.disabled ? '<span class="text-red-600 text-xs">(موقوف)</span>' : ''}</div>
         <div class="text-xs text-gray-500" dir="ltr" style="text-align:right">${esc(u.u)} / ${esc(u.p)}</div></div>
-        <span class="text-xs bg-[#efe6d6] rounded-lg px-2 py-1">${u.role === 'admin' ? 'مدير' : locName(u.branch)}</span>
+        <span class="text-xs bg-[#efe6d6] rounded-lg px-2 py-1">${roleLabel(u)}</span>
       </div>
-      ${u.role === 'admin' ? '<div class="text-xs text-gray-500 mb-2">صلاحيات كاملة</div>' : `
+      ${u.role === 'admin' ? '<div class="text-xs text-gray-500 mb-2">صلاحيات كاملة</div>' : u.role === 'lookup' ? '<div class="text-xs text-gray-500 mb-2">بحث المنتجات فقط — قراءة بدون أي تعديل</div>' : `
       <div class="space-y-1 mb-2">${PERMS.map(p => `
         <label class="flex items-center gap-2 text-sm"><input type="checkbox" class="w-5 h-5" ${(!u.tabs || u.tabs.includes(p.k)) ? 'checked' : ''} onchange="accPerm('${u.u}')" data-u="${u.u}" data-k="${p.k}"> ${p.t}</label>`).join('')}
       </div>`}
-      <div class="border-t pt-2 mb-2 space-y-1">
+      <div class="border-t pt-2 mb-2 space-y-1 ${u.role === 'lookup' ? 'hidden' : ''}">
         ${[['cancel','إلغاء فاتورة البيع'],['return','عمل مرتجع'],['transfer','إنشاء تحويلات']].map(([k,t]) => `
         <label class="flex items-center gap-2 text-sm"><input type="checkbox" class="w-5 h-5" ${userCan(u,k) ? 'checked' : ''} onchange="accCan('${u.u}')" data-pu="${u.u}" data-pk="${k}"> ${t}</label>`).join('')}
       </div>
