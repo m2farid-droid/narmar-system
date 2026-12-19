@@ -793,7 +793,7 @@ function vLookup(){
     <input id="sq" class="inp mt-1" dir="ltr" placeholder="مثال: J7.1-E" value="${esc(ui.q)}" oninput="ui.q=this.value;renderLookup()" autocomplete="off">
     <div class="flex gap-2 flex-wrap mt-3">
       <button onclick="ui.bsel=null;renderLookup()" class="btn text-xs ${!ui.bsel ? 'bg-gold text-white' : 'bg-[#efe6d6]'}">كل الفروع</button>
-      ${BRANCHES.map(b => `<button onclick="ui.bsel='${b.key}';renderLookup()" class="btn text-xs ${ui.bsel === b.key ? 'bg-gold text-white' : 'bg-[#efe6d6]'}">${esc(b.name)}</button>`).join('')}
+      ${LOCS.map(b => `<button onclick="ui.bsel='${b.key}';renderLookup()" class="btn text-xs ${ui.bsel === b.key ? 'bg-gold text-white' : 'bg-[#efe6d6]'}">${esc(b.name)}</button>`).join('')}
     </div>
   </div>
   <div id="oth"></div>`;
@@ -805,7 +805,7 @@ function renderLookup(){
   if (!q) { box.innerHTML = '<div class="text-center text-gray-500 p-8">اكتب كود الموديل أو اسمه لعرض المتاح في الفروع 🔎</div>'; return; }
   const list = db.products.filter(p => String(p.sku || '').toLowerCase().includes(q) || String(p.name || '').toLowerCase().includes(q));
   if (!list.length) { box.innerHTML = '<div class="text-center text-red-600 p-8">لا يوجد موديل بهذا الكود</div>'; return; }
-  const locs = ui.bsel ? BRANCHES.filter(b => b.key === ui.bsel) : BRANCHES;
+  const locs = ui.bsel ? LOCS.filter(b => b.key === ui.bsel) : LOCS;
   box.innerHTML = list.map(p => {
     const avail = locs.filter(b => totalAt(p, b.key) > 0);
     return `
