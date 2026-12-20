@@ -59,13 +59,33 @@ function seedData(){
 }
 /* ===== التخزين السحابي (Firebase Realtime Database عبر REST) ===== */
 const FB = 'https://narmar-egy-default-rtdb.firebaseio.com/narmar';
+const API_KEY = 'AIzaSyAdE6qA513wvpbvxfmcQXektW7TY61-cuU';
+const LOGIN_URL = 'https://narmar-auth.m2farid.workers.dev/login';
+const REFRESH_URL = 'https://securetoken.googleapis.com/v1/token?key=' + API_KEY;
+const authQS = () => TOKEN ? '?auth=' + encodeURIComponent(TOKEN) : '';
+async function refreshToken(){
+  if (!RTOKEN) return false;
+  try {
+    const r = await fetch(REFRESH_URL, {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body:'grant_type=refresh_token&refresh_token=' + encodeURIComponent(RTOKEN)});
+    if (!r.ok) return false;
+    const j = await r.json();
+    TOKEN = j.id_token; RTOKEN = j.refresh_token || RTOKEN; saveSession(); return true;
+  } catch(e){ return false; }
+}
 async function fb(method, path, body){
-  const r = await fetch(FB + path + '.json', {method, headers:{'Content-Type':'application/json'}, body: body === undefined ? undefined : JSON.stringify(body)});
+  const go = () => fetch(FB + path + '.json' + authQS(), {method, headers:{'Content-Type':'application/json'}, body: body === undefined ? undefined : JSON.stringify(body)});
+  let r = await go();
+  if (r.status === 401 && RTOKEN && await refreshToken()) r = await go();
   if (!r.ok) throw new Error('HTTP ' + r.status);
   return r.json();
 }
-const cloudSet = (p, v) => fb('PUT', p, v);
-const cloudDel = p => fb('DELETE', p);
+const cloudSet = (p, v) => { const pr = fb('PUT', p, v); if (String(p).indexOf('/users/') === 0) pr.then(pushDirectory, () => {}); return pr; };
+const cloudDel = p => { const pr = fb('DELETE', p); if (String(p).indexOf('/users/') === 0) pr.then(pushDirectory, () => {}); return pr; };
+function pushDirectory(){
+  const dir = {}; (db.users || []).forEach(u => dir[u.u] = {name:u.name, role:u.role, branch:u.branch, disabled:!!u.disabled});
+  return fb('PUT', '/directory', dir);
+}
 // تحويل بين شكل البيانات في الذاكرة وشكلها في السحابة
 function toCloud(d){
   const c = {products:{}, stock:d.stock || {}, sales:{}, users:{}, branches:{}, transfers:{}};
@@ -77,21 +97,29 @@ function toCloud(d){
   return c;
 }
 function fromCloud(c){
-  return {products:Object.values(c.products || {}), stock:c.stock || {}, sales:Object.values(c.sales || {}), users:Object.values(c.users || {}), branches:c.branches ? Object.values(c.branches) : DEFAULT_BRANCHES.map(b => ({...b})), transfers:Object.values(c.transfers || {})};
+  return {products:Object.values(c.products || {}), stock:c.stock || {}, sales:Object.values(c.sales || {}), users:Object.values(c.users || {}), branches:c.branches ? Object.values(c.branches) : DEFAULT_BRANCHES.map(b => ({...b})), transfers:Object.values(c.transfers || {}), dir:c.directory || {}};
 }
+// كل حساب يقرأ المسارات المسموح له بها فقط — قواعد Firebase هي التي تمنع الباقي
 async function loadDB(){
-  let c = await fb('GET', '');
-  // البيانات التجريبية تُضاف مرة واحدة فقط (أول تشغيل)، وبعدها لا تعود حتى لو حُذفت كل المنتجات
-  if (!c || (!c.products && !(c.meta && c.meta.seeded))) { c = toCloud(seedData()); c.meta = {seeded:true}; await fb('PUT', '', c); }
-  else if (!c.meta) { c.meta = {seeded:true}; await cloudSet('/meta', c.meta); }
-  if (!c.users) { c.users = toCloud({products:[], users:DEFAULT_USERS}).users; await cloudSet('/users', c.users); }
-  if (!c.branches) { c.branches = {}; DEFAULT_BRANCHES.forEach(b => c.branches[b.key] = b); await cloudSet('/branches', c.branches); }
+  const role = (session && session.role) || 'lookup';
+  const want = ['/products', '/stock', '/branches'];
+  if (role === 'admin' || role === 'branch') { want.push('/sales', '/transfers', '/directory'); }
+  if (role === 'admin') { want.push('/users', '/meta'); }
+  const res = await Promise.all(want.map(p => fb('GET', p)));
+  const c = {products:{}, stock:{}, sales:{}, transfers:{}, branches:{}, users:{}, directory:{}, meta:null};
+  want.forEach((p, i) => { c[p.slice(1)] = res[i] || {}; });
   const d = fromCloud(c); applyBranches(d.branches); return d;
 }
 function sync(promise){ promise.catch(() => toast('تعذر الحفظ على السحابة - تأكد من الإنترنت', true)); return promise; }
-let db = {products:[], stock:{}, sales:[], users:[], branches:[], transfers:[]};
-let session = null;
-try { session = JSON.parse(localStorage.getItem(SESSION_KEY)); } catch(e){}
+let db = {products:[], stock:{}, sales:[], users:[], branches:[], transfers:[], dir:{}};
+let session = null, TOKEN = null, RTOKEN = null;
+try {
+  const s = JSON.parse(localStorage.getItem(SESSION_KEY));
+  if (s && s.profile && s.refreshToken) { session = s.profile; TOKEN = s.idToken || null; RTOKEN = s.refreshToken; }
+} catch(e){}
+function saveSession(){
+  try { localStorage.setItem(SESSION_KEY, JSON.stringify({profile:session, idToken:TOKEN, refreshToken:RTOKEN})); } catch(e){}
+}
 let tab = null;                // التبويب الحالي
 let ui = {cq:'', bsel:null, loc:'main', date:today(), repBranch:'all', q:'', per:'today', from:today(), to:today()};  // حالة الواجهة
 
@@ -126,16 +154,35 @@ function renderLogin(){
   </div>`;
   document.getElementById('lp').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
 }
-function doLogin(){
+let loggingIn = false;
+async function doLogin(){
+  if (loggingIn) return;
   const u = document.getElementById('lu').value.trim().toLowerCase(), p = document.getElementById('lp').value;
-  const user = db.users.find(x => x.u === u && x.p === p);
-  if (user && user.disabled) return toast('هذا الحساب موقوف', true);
-  if (user && !userOk(user)) return toast('هذا الفرع غير مفعّل حالياً', true);
-  if (!user) return toast('بيانات الدخول غير صحيحة', true);
-  session = user; try { localStorage.setItem(SESSION_KEY, JSON.stringify(user)); } catch(e){}
-  tab = null; renderApp();
+  if (!u || !p) return toast('اكتب اسم المستخدم وكلمة المرور', true);
+  const btn = document.querySelector('#app button.btn');
+  loggingIn = true;
+  if (btn) { btn.disabled = true; btn.textContent = 'جاري الدخول...'; }
+  try {
+    const r = await fetch(LOGIN_URL, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({u, p})});
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 403 && j.error === 'disabled') return toast('هذا الحساب موقوف', true);
+    if (r.status === 403 && j.error === 'inactive') return toast('هذا الفرع غير مفعّل حالياً', true);
+    if (!r.ok || !j.idToken) return toast('بيانات الدخول غير صحيحة', true);
+    session = j.profile; TOKEN = j.idToken; RTOKEN = j.refreshToken; saveSession();
+    db = await loadDB();
+    tab = null; renderApp();
+  } catch(e){ toast('تعذر الاتصال، تأكد من الإنترنت', true); }
+  finally {
+    loggingIn = false;
+    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = 'تسجيل الدخول'; }
+  }
 }
-function logout(){ session = null; try { localStorage.removeItem(SESSION_KEY); } catch(e){} renderLogin(); }
+function logout(){
+  session = null; TOKEN = null; RTOKEN = null;
+  try { localStorage.removeItem(SESSION_KEY); } catch(e){}
+  db = {products:[], stock:{}, sales:[], users:[], branches:[], transfers:[], dir:{}};
+  renderLogin();
+}
 
 /* ===== الهيكل العام + التبويبات ===== */
 function tabsFor(){
@@ -533,7 +580,7 @@ const cancelTransfer = id => { if (confirm('إلغاء التحويل وإرجا
 function trCard(t){
   const adm = session.role === 'admin', me = session.branch;
   const st = {pending:['⏳ بانتظار الاستلام','bg-amber-100 text-amber-800'], received:['✅ تم الاستلام','bg-green-100 text-green-800'], rejected:['↩ مرفوض','bg-red-100 text-red-700'], cancelled:['✖ ملغي','bg-gray-200 text-gray-700']}[t.status] || ['', ''];
-  const who = n => { const u = db.users.find(x => x.u === n); return n ? esc(u ? u.name : n) : '—'; };
+  const who = n => { const u = db.users.find(x => x.u === n) || (db.dir || {})[n]; return n ? esc(u ? u.name : n) : '—'; };
   const canRecv = t.status === 'pending' && (adm || t.to === me), canCancel = t.status === 'pending' && (adm || t.from === me);
   return `<div class="card p-3">
     <div class="flex justify-between gap-2">
@@ -698,7 +745,7 @@ function closeInv(){ const e = document.getElementById('inv'); if (e) e.remove()
 function showInvoice(id){
   const s = db.sales.find(x => String(x.id) === String(id)); if (!s) return;
   const p = db.products.find(x => x.id === s.pid), unit = s.price || s.total / s.qty, ret = s.retQty || 0;
-  const who = n => { const u = db.users.find(x => x.u === n); return n ? esc(u ? u.name : n) : '—'; };
+  const who = n => { const u = db.users.find(x => x.u === n) || (db.dir || {})[n]; return n ? esc(u ? u.name : n) : '—'; };
   const row = (k, v, c) => `<div class="flex justify-between py-2 border-b text-sm"><span class="text-gray-500">${k}</span><span class="font-bold ${c || ''}">${v}</span></div>`;
   const st = s.cancelled ? '<span class="text-red-600">ملغاة</span>' : (ret ? '<span class="text-amber-700">بها مرتجع</span>' : '<span class="text-green-700">مكتملة</span>');
   const canDo = !s.cancelled && netQty(s) > 0 && canAct(s);
@@ -945,12 +992,19 @@ function accDel(n){ if (!confirm('حذف الحساب نهائياً؟')) return
 
 /* ===== تشغيل النظام ===== */
 async function refreshData(manual){
+  if (!session) return;
   try {
     const nd = await loadDB();
     if (JSON.stringify(nd) === JSON.stringify(db)) { if (manual === true) toast('البيانات محدثة'); return; }
     const oldT = new Map((db.transfers || []).map(t => [t.id, t.status]));
     db = nd;
-    if (session) { const l = db.users.find(u => u.u === session.u && userOk(u)); if (!l) return logout(); session = l; }
+    if (session) {
+      const rec = session.role === 'admin' ? db.users.find(u => u.u === session.u) : (db.dir || {})[session.u];
+      if (!rec || rec.disabled) return logout();
+      if (rec.role === 'branch' && !isLive(rec.branch)) return logout();
+      session = Object.assign({}, session, {name: rec.name || session.name});
+      saveSession();
+    }
     if (session) {
       const adm = session.role === 'admin', me = session.branch;
       const arrived = db.transfers.filter(t => !oldT.has(t.id) && t.status === 'pending' && (adm || t.to === me));
@@ -964,13 +1018,14 @@ async function refreshData(manual){
   } catch(e){ if (manual === true) toast('تعذر التحديث', true); }
 }
 async function boot(){
+  if (!session) { renderLogin(); if (!boot.t) boot.t = setInterval(refreshData, 15000); return; }
   document.getElementById('app').innerHTML = '<div class="min-h-screen flex items-center justify-center font-bold gold text-xl">جاري تحميل البيانات...</div>';
   try { db = await loadDB(); } catch(e){
-    document.getElementById('app').innerHTML = '<div class="p-8 text-center"><div class="text-red-600 font-bold mb-3">تعذر الاتصال بقاعدة البيانات</div><button onclick="boot()" class="btn bg-ink text-white">إعادة المحاولة</button></div>';
+    if (!TOKEN) { logout(); return; }
+    document.getElementById('app').innerHTML = '<div class="p-8 text-center"><div class="text-red-600 font-bold mb-3">تعذر الاتصال بقاعدة البيانات</div><button onclick="boot()" class="btn bg-ink text-white">إعادة المحاولة</button><button onclick="logout()" class="btn bg-white border text-sm mt-3">تسجيل الخروج</button></div>';
     return;
   }
-  const live = session && db.users.find(u => u.u === session.u && userOk(u));
-  if (live) { session = live; renderApp(); } else renderLogin();
+  renderApp();
   if (!boot.t) boot.t = setInterval(refreshData, 15000);   // تحديث تلقائي كل 15 ثانية
 }
 boot();
